@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Magenta ApS <https://magenta.dk>
 # SPDX-License-Identifier: MPL-2.0
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from dataclasses import field
@@ -79,7 +80,7 @@ async def fetcher(
     graphql_client: GraphQLClient,
     listener: UUID,
     path: str,
-    rate_limit_allowed: asyncio.Event,
+    fetch_lock: asyncio.Lock,
     fetcher_number: int,
 ) -> None:
     log = logger.bind(listener=listener, n=fetcher_number)
@@ -96,21 +97,24 @@ async def fetcher(
         request_id = str(uuid4())
         with bound_contextvars(request_id=request_id):
             try:
-                # Wait until the event is set. This will pause the fetcher if
-                # another fetcher for the same listener received a Retry-After.
-                await rate_limit_allowed.wait()
-
-                # Fetch GraphQL event from MO
-                try:
-                    event = await graphql_client.fetch_event(listener)
-                except ConnectError:  # pragma: no cover
-                    log.warning("Unable to fetch event (ConnectError)")
-                    await asyncio.sleep(5)
-                    continue
-                log.debug("Fetched event", graphql_event=event)
-                if event is None:
-                    await asyncio.sleep(NO_EVENT_SLEEP_DURATION)
-                    continue
+                # Only one fetcher (per listener) fetches an event at a time.
+                # If there are no events it keeps the lock while sleeping. If
+                # there is an event, the lock is released before handling it,
+                # immediately unblocking another fetcher.
+                async with fetch_lock:
+                    # Fetch GraphQL event from MO
+                    try:
+                        event = await graphql_client.fetch_event(listener)
+                    except ConnectError:  # pragma: no cover
+                        log.warning("Unable to fetch event (ConnectError)")
+                        await asyncio.sleep(5)
+                        continue
+                    log.debug("Fetched event", graphql_event=event)
+                    if event is None:
+                        # Sleep before releasing the lock so all other fetches
+                        # are also paused if there are no events.
+                        await asyncio.sleep(NO_EVENT_SLEEP_DURATION)
+                        continue
 
                 # HTTP POST event to the integration
                 try:
@@ -150,10 +154,12 @@ async def fetcher(
                         # https://datatracker.ietf.org/doc/html/rfc7231#section-7.1.3
                         # https://datatracker.ietf.org/doc/html/rfc7231#section-7.1.1.1
                         delay = int(retry_after)
-                        log.warning("Rate-limited", delay=delay)
-                        rate_limit_allowed.clear()  # pause all fetchers for this listener
-                        await asyncio.sleep(delay)
-                        rate_limit_allowed.set()  # resume all fetchers for this listener
+                        # Calculate resume time before waiting for the lock
+                        resume_at = time.monotonic() + delay
+                        log.warning("Rate-limited", delay=delay, resume_at=resume_at)
+                        # Pause all fetchers for this listener
+                        async with fetch_lock:
+                            await asyncio.sleep(resume_at - time.monotonic())
                     continue
                 log.debug("Acknowledging event", graphql_event=event)
                 await graphql_client.acknowledge_event(event.token)
@@ -207,9 +213,8 @@ async def lifespan(
                         routing_key=listener.routing_key,
                     )
                 )
-                # All fetchers for a listener share the same rate-limiting
-                rate_limit_allowed = asyncio.Event()
-                rate_limit_allowed.set()
+                # All fetchers for a listener share the same rate-limiting lock
+                fetch_lock = asyncio.Lock()
                 for i in range(listener.parallelism):
                     tg.create_task(
                         fetcher(
@@ -218,7 +223,7 @@ async def lifespan(
                             graphql_client=graphql_client,
                             listener=graphql_listener.uuid,
                             path=listener.path,
-                            rate_limit_allowed=rate_limit_allowed,
+                            fetch_lock=fetch_lock,
                             fetcher_number=i,
                         )
                     )
